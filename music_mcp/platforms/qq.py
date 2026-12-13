@@ -654,6 +654,42 @@ class QQMusicPlatform(MusicPlatform):
 
         return await _qq_run(_find)
 
+    async def _match_songs(
+        self, client: Any, songs: list[Song]
+    ) -> tuple[list[tuple[int, int]], list[dict[str, str]], list[str], list[str]]:
+        """逐首搜索并匹配 QQ 曲库 id，同时保留搜索异常供上层诊断。"""
+        matched: list[tuple[int, int]] = []
+        matched_meta: list[dict[str, str]] = []
+        failed: list[str] = []
+        search_errors: list[str] = []
+        seen_errors: set[str] = set()
+        ids: set[int] = set()
+        for song in songs:
+            query = f"{song.name} {song.artist}".strip()
+            try:
+                result = await client.search.search_by_type(
+                    keyword=query, search_type=SearchType.SONG, num=5, page=1
+                )
+                chosen = _pick(list(getattr(result, "song", None) or []), song.artist,
+                               ids, song.name)
+            except Exception as exc:  # noqa: BLE001 - 单首失败不该毁掉整批
+                code = getattr(exc, "code", None)
+                if exc.__class__.__name__ in {"LoginExpiredError", "NotLoginError"} or code in EXPIRED_CODES:
+                    raise
+                err = f"{exc.__class__.__name__}: {exc}"
+                if err not in seen_errors and len(search_errors) < 5:
+                    seen_errors.add(err)
+                    search_errors.append(err)
+                chosen = None
+            song_id = _song_id(chosen) if chosen is not None else 0
+            if not song_id:
+                failed.append(query)
+                continue
+            ids.add(song_id)
+            matched.append((song_id, 0))
+            matched_meta.append(song.as_dict())
+        return matched, matched_meta, failed, search_errors
+
     async def create_playlist(self, name: str, songs: list[Song], count: int) -> CreateResult:
         """建歌单。歌名和曲目都由上层（compose.py）定好，这里只负责落地。"""
         if not vault.qq_is_complete(vault.get_qq()):
@@ -663,46 +699,28 @@ class QQMusicPlatform(MusicPlatform):
         selected = songs[:max(1, count)]
 
         async def _create(credential):
-            matched: list[tuple[int, int]] = []
-            matched_meta: list[dict[str, str]] = []
-            failed: list[str] = []
-            ids: set[int] = set()
             async with Client(credential=credential) as client:
-                for song in selected:
-                    query = f"{song.name} {song.artist}".strip()
-                    try:
-                        result = await client.search.search_by_type(
-                            keyword=query, search_type=SearchType.SONG, num=5, page=1
-                        )
-                        chosen = _pick(list(getattr(result, "song", None) or []), song.artist,
-                                       ids, song.name)
-                    except Exception:
-                        chosen = None
-                    song_id = _song_id(chosen) if chosen is not None else 0
-                    if not song_id:
-                        failed.append(query)
-                        continue
-                    ids.add(song_id)
-                    matched.append((song_id, 0))
-                    matched_meta.append(song.as_dict())
+                matched, matched_meta, failed, search_errors = await self._match_songs(client, selected)
+                extra = {"search_errors": search_errors} if search_errors else {}
                 if not matched:
+                    err_msg = (f"没有匹配到任何歌曲（搜索异常: {search_errors[0]}）"
+                               if search_errors else "没有匹配到任何歌曲")
                     return CreateResult(platform=self.key.value, ok=False, playlist_name=name,
-                                        failed=failed, error="没有匹配到任何歌曲")
+                                        failed=failed, error=err_msg, extra=extra)
                 created = await client.songlist.create(dirname=name, credential=credential)
                 dirid = int(getattr(created, "dirid", 0) or 0)
                 if not dirid:
                     return CreateResult(platform=self.key.value, ok=False, playlist_name=name,
-                                        failed=failed, error="QQ 音乐未返回 dirid")
+                                        failed=failed, error="QQ 音乐未返回 dirid", extra=extra)
                 added = await client.songlist.add_songs(dirid=dirid, song_info=matched,
                                                         tid=0, credential=credential)
                 if not added:
                     return CreateResult(platform=self.key.value, ok=False, playlist_name=name,
                                         playlist_id=str(dirid), failed=failed,
-                                        error="歌单已创建但加歌被拒绝")
+                                        error="歌单已创建但加歌被拒绝", extra=extra)
             return CreateResult(platform=self.key.value, ok=True, playlist_name=name,
                                 playlist_id=str(dirid), added=len(matched),
-                                failed=failed, matched=matched_meta)
-
+                                failed=failed, matched=matched_meta, extra=extra)
 
         return await _qq_run(_create)
 
@@ -785,37 +803,27 @@ class QQMusicPlatform(MusicPlatform):
                     "error": f"dirid 必须是数字，收到 {playlist_id!r}"}
 
         async def _add(credential):
-            matched: list[tuple[int, int]] = []
-            matched_meta: list[dict[str, str]] = []
-            failed: list[str] = []
-            ids: set[int] = set()
             async with Client(credential=credential) as client:
-                for song in songs:
-                    query = f"{song.name} {song.artist}".strip()
-                    try:
-                        result = await client.search.search_by_type(
-                            keyword=query, search_type=SearchType.SONG, num=5, page=1)
-                        chosen = _pick(list(getattr(result, "song", None) or []), song.artist,
-                                       ids, song.name)
-                    except Exception:  # noqa: BLE001 - 单首失败不该毁掉整批
-                        chosen = None
-                    song_id = _song_id(chosen) if chosen is not None else 0
-                    if not song_id:
-                        failed.append(query)
-                        continue
-                    ids.add(song_id)
-                    matched.append((song_id, 0))
-                    matched_meta.append(song.as_dict())
+                matched, matched_meta, failed, search_errors = await self._match_songs(client, songs)
                 if not matched:
-                    return {"ok": False, "service": self.key.value, "playlist_id": str(dirid),
-                            "failed": failed, "error": "没有匹配到任何歌曲"}
+                    err_msg = (f"没有匹配到任何歌曲（搜索异常: {search_errors[0]}）"
+                               if search_errors else "没有匹配到任何歌曲")
+                    res: dict[str, Any] = {"ok": False, "service": self.key.value,
+                                           "playlist_id": str(dirid), "failed": failed,
+                                           "error": err_msg}
+                    if search_errors:
+                        res["search_errors"] = search_errors
+                    return res
                 added = await client.songlist.add_songs(dirid=dirid, song_info=matched,
                                                         tid=0, credential=credential)
             ok = bool(added)
-            return {"ok": ok, "service": self.key.value, "playlist_id": str(dirid),
-                    "added": len(matched) if ok else 0,
-                    "matched": matched_meta if ok else [], "failed": failed,
-                    "error": "" if ok else "QQ 拒绝了加歌请求"}
+            res = {"ok": ok, "service": self.key.value, "playlist_id": str(dirid),
+                   "added": len(matched) if ok else 0,
+                   "matched": matched_meta if ok else [], "failed": failed,
+                   "error": "" if ok else "QQ 拒绝了加歌请求"}
+            if search_errors:
+                res["search_errors"] = search_errors
+            return res
 
         return await _qq_run(_add)
 
